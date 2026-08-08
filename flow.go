@@ -4,6 +4,7 @@
 package flow
 
 import (
+	"reflect"
 	"sync"
 	"sync/atomic"
 )
@@ -42,8 +43,13 @@ type flowStore[T any] struct {
 }
 
 // New creates a new Store with the given initial state.
+// By default, Set/Update skip subscriber notification when the new value
+// equals the old value (using reflect.DeepEqual). Disable with
+// WithEqualFunc[int](nil) or supply a custom comparator.
 func New[T any](initialState T, opts ...Option[T]) Store[T] {
-	options := Options[T]{}
+	options := Options[T]{
+		EqualFunc: valuesEqual[T],
+	}
 	for _, opt := range opts {
 		opt(&options)
 	}
@@ -66,28 +72,16 @@ func (f *flowStore[T]) Set(val T) {
 	oldVal := f.value
 	f.value = val
 
-	// Read-Copy-Notify: Copy callbacks to a local slice while holding the lock
-	callbacks := make([]Listener[T], len(f.subs))
-	for i, entry := range f.subs {
-		callbacks[i] = entry.cb
-	}
-	f.mu.Unlock() // FREE THE LOCK before notifying
-
-	// Run Middlewares outside the lock
-	for _, mw := range f.options.Middlewares {
-		mw(oldVal, val)
+	// No-op if value unchanged and dedup enabled (default for comparable types)
+	if f.options.EqualFunc != nil && f.options.EqualFunc(oldVal, val) {
+		f.mu.Unlock()
+		return
 	}
 
-	// Fire callbacks safely outside the lock
-	if f.options.AsyncBroadcast {
-		for _, cb := range callbacks {
-			go cb(val)
-		}
-	} else {
-		for _, cb := range callbacks {
-			cb(val)
-		}
-	}
+	callbacks := f.copyCallbacks()
+	f.mu.Unlock()
+
+	f.notify(oldVal, val, callbacks)
 }
 
 func (f *flowStore[T]) Update(fn func(current T) T) {
@@ -96,14 +90,59 @@ func (f *flowStore[T]) Update(fn func(current T) T) {
 	newVal := fn(f.value)
 	f.value = newVal
 
-	// Read-Copy-Notify
+	if f.options.EqualFunc != nil && f.options.EqualFunc(oldVal, newVal) {
+		f.mu.Unlock()
+		return
+	}
+
+	callbacks := f.copyCallbacks()
+	f.mu.Unlock()
+
+	f.notify(oldVal, newVal, callbacks)
+}
+
+func (f *flowStore[T]) Subscribe(listener Listener[T]) Unsubscribe {
+	f.mu.Lock()
+
+	id := f.nextID.Add(1)
+	f.subs = append(f.subs, listenerEntry[T]{id: id, cb: listener})
+	currentVal := f.value
+	async := f.options.AsyncBroadcast
+
+	f.mu.Unlock()
+
+	// Fire initial value — respects AsyncBroadcast setting
+	if async {
+		go listener(currentVal)
+	} else {
+		listener(currentVal)
+	}
+
+	return func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+
+		for i, entry := range f.subs {
+			if entry.id == id {
+				f.subs = append(f.subs[:i], f.subs[i+1:]...)
+				break
+			}
+		}
+	}
+}
+
+// copyCallbacks snapshots the current subscriber callbacks while the write lock is held.
+func (f *flowStore[T]) copyCallbacks() []Listener[T] {
 	callbacks := make([]Listener[T], len(f.subs))
 	for i, entry := range f.subs {
 		callbacks[i] = entry.cb
 	}
-	f.mu.Unlock()
+	return callbacks
+}
 
-	// Run Middlewares outside the lock
+// notify fires middlewares then dispatches to subscribers.
+// Lock MUST NOT be held when calling this.
+func (f *flowStore[T]) notify(oldVal, newVal T, callbacks []Listener[T]) {
 	for _, mw := range f.options.Middlewares {
 		mw(oldVal, newVal)
 	}
@@ -119,37 +158,9 @@ func (f *flowStore[T]) Update(fn func(current T) T) {
 	}
 }
 
-func (f *flowStore[T]) Subscribe(listener Listener[T]) Unsubscribe {
-	f.mu.Lock()
-
-	// Issue a unique ID for this subscriber
-	id := f.nextID.Add(1)
-	f.subs = append(f.subs, listenerEntry[T]{id: id, cb: listener})
-
-	// Important: We must not hold the lock while notifying the immediate state
-	// But it is common in reactive stores to fire the listener immediately with current state.
-	// Wait, the plan didn't explicitly mention immediate firing upon subscribe,
-	// but it's a common pattern (like in Svelte stores). Let's stick to standard notify on update for now,
-	// or fire immediately? Svelte fires immediately. Let's fire immediately outside the lock.
-	currentVal := f.value
-	f.mu.Unlock()
-
-	// We notify the new subscriber with the current state immediately upon subscription.
-	listener(currentVal)
-
-	return func() {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-
-		// Find and remove the listener by ID
-		for i, entry := range f.subs {
-			if entry.id == id {
-				// Remove without preserving order to be fast
-				// Or preserve order if it matters? Usually order doesn't matter much.
-				// Let's preserve order to be safe and predictable.
-				f.subs = append(f.subs[:i], f.subs[i+1:]...)
-				break
-			}
-		}
-	}
+// valuesEqual uses reflect.DeepEqual as a default equality check
+// when no custom EqualFunc is provided. This avoids spurious
+// notifications on Set(sameValue).
+func valuesEqual[T any](a, b T) bool {
+	return reflect.DeepEqual(a, b)
 }
