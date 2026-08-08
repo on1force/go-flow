@@ -113,9 +113,9 @@ func (f *flowStore[T]) Subscribe(listener Listener[T]) Unsubscribe {
 
 	// Fire initial value — respects AsyncBroadcast setting
 	if async {
-		go listener(currentVal)
+		go safeCall(func() { listener(currentVal) })
 	} else {
-		listener(currentVal)
+		safeCall(func() { listener(currentVal) })
 	}
 
 	return func() {
@@ -144,18 +144,32 @@ func (f *flowStore[T]) copyCallbacks() []Listener[T] {
 // Lock MUST NOT be held when calling this.
 func (f *flowStore[T]) notify(oldVal, newVal T, callbacks []Listener[T]) {
 	for _, mw := range f.options.Middlewares {
-		mw(oldVal, newVal)
+		mw := mw
+		safeCall(func() { mw(oldVal, newVal) })
 	}
 
 	if f.options.AsyncBroadcast {
 		for _, cb := range callbacks {
-			go cb(newVal)
+			cb := cb
+			go safeCall(func() { cb(newVal) })
 		}
 	} else {
 		for _, cb := range callbacks {
-			cb(newVal)
+			cb := cb
+			safeCall(func() { cb(newVal) })
 		}
 	}
+}
+
+// safeCall isolates a single callback invocation so that a panicking
+// subscriber or middleware can't crash the caller of Set/Update (sync
+// mode) or the whole process (async mode, where an unrecovered goroutine
+// panic is otherwise fatal).
+func safeCall(fn func()) {
+	defer func() {
+		_ = recover()
+	}()
+	fn()
 }
 
 // valuesEqual uses reflect.DeepEqual as a default equality check
