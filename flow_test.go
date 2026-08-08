@@ -409,3 +409,50 @@ func TestStore_DerivedNoDoubleFire(t *testing.T) {
 		t.Errorf("expected 2 calls, got %d", callCount)
 	}
 }
+
+func TestStore_PanicInSubscriberDoesNotCrash(t *testing.T) {
+	store := flow.New(0)
+	store.Subscribe(func(state int) {
+		if state == 1 {
+			panic("boom")
+		}
+	})
+	store.Set(1) // must not panic out of Set
+	if got := store.Get(); got != 1 {
+		t.Errorf("expected 1, got %d", got)
+	}
+}
+
+func TestStore_PanicInAsyncSubscriberDoesNotCrashProcess(t *testing.T) {
+	store := flow.New(0, flow.WithAsyncBroadcast[int]())
+	done := make(chan struct{})
+	store.Subscribe(func(state int) {
+		if state == 1 {
+			defer close(done)
+			panic("boom")
+		}
+	})
+	store.Set(1)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("async panicking subscriber never ran")
+	}
+}
+
+func TestDerived_CloseDetachesFromParent(t *testing.T) {
+	parent := flow.New(0)
+	child := flow.Derived(parent, func(p int) int { return p * 2 })
+
+	parent.Set(5)
+	if child.Get() != 10 {
+		t.Fatalf("expected 10, got %d", child.Get())
+	}
+
+	child.Close()
+
+	parent.Set(100)
+	if child.Get() != 10 {
+		t.Fatalf("expected child to stay at 10 after Close, got %d", child.Get())
+	}
+}
