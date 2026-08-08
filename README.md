@@ -1,15 +1,13 @@
-# 📦 Flow: Reactive State Management for Go
+# Flow
 
-`go-flow` brings the ergonomics of frontend reactive stores (like Svelte stores or Zustand) to Go, strictly adhering to Go idioms. It provides a standardized, zero-dependency, concurrency-safe way to manage shared reactive state across long-running routines.
+Reactive state stores for Go — the ergonomics of Zustand/Svelte stores, built on the standard library.
 
-## Core Tenets
+- **Zero dependencies**
+- **Generics-first** — no `interface{}`, no casting
+- **Deadlock-proof** — subscribers are notified outside the lock, so calling `Set`/`Get` from within a callback is safe
+- **Panic-safe** — a panicking subscriber or middleware can't crash the writer or the process
 
-- **Zero Dependencies:** Relies entirely on the Go standard library.
-- **Generics-First:** Fully type-safe. No `interface{}` casting.
-- **Deadlock-Proof:** Built on a "Read-Copy-Notify" pattern that guarantees lock contention and deadlocks are impossible during subscriber notification.
-- **Extensible:** First-class functional options and middleware support.
-
-## Installation
+## Install
 
 ```bash
 go get github.com/on1force/go-flow
@@ -17,94 +15,56 @@ go get github.com/on1force/go-flow
 
 ## Usage
 
-### Basic Store
-
 ```go
-package main
+store := flow.New(0)
 
-import (
-	"fmt"
-	"github.com/on1force/go-flow"
-)
-
-func main() {
-	// Create a new store with initial state
-	store := flow.New(0)
-
-	// Subscribe to changes
-	unsub := store.Subscribe(func(state int) {
-		fmt.Printf("State is now: %d\n", state)
-	})
-	defer unsub()
-
-	// Update state
-	store.Set(5)
-	
-	store.Update(func(current int) int {
-		return current * 2
-	})
-}
-```
-
-### Extensibility & Middlewares
-
-You can plug into the state transition lifecycle using Middlewares.
-
-```go
-import (
-	"github.com/on1force/go-flow"
-	"github.com/on1force/go-flow/middleware"
-)
-
-func main() {
-	// Use the built-in logger middleware
-	store := flow.New("initial", flow.WithMiddleware(middleware.Logger[string]()))
-	
-	store.Set("updated") 
-	// Output: 2026/06/13 12:00:00 State transitioned from initial to updated
-}
-```
-
-### Derived Stores (Computed State)
-
-Create a read-only projection of a parent store. When the parent updates, the derived store maps the new state and notifies its own subscribers.
-
-```go
-parentStore := flow.New(10)
-
-// Create a derived store that returns true if the parent is > 50
-childStore := flow.Derived(parentStore, func(p int) bool {
-    return p > 50
+unsub := store.Subscribe(func(state int) {
+    fmt.Println("state is now:", state)
 })
+defer unsub()
 
-childStore.Subscribe(func(isLarge bool) {
-    fmt.Printf("Is Large? %v\n", isLarge)
-})
-
-parentStore.Set(100) // triggers the childStore subscriber with `true`
+store.Set(5)
+store.Update(func(current int) int { return current * 2 })
 ```
 
-### Asynchronous Broadcasting
+By default, `Set`/`Update` skip notifying subscribers when the new value equals the old one (checked with `reflect.DeepEqual`). Disable this with `flow.WithEqualFunc[int](nil)`, or supply your own comparator for cheaper/custom equality.
 
-By default, `Set` and `Update` block until all subscribers are notified sequentially. For UI apps or heavy listeners, you can enable async broadcasting to fire each subscriber in its own goroutine.
+## Derived stores
+
+A read-only projection that stays in sync with a parent store.
+
+```go
+parent := flow.New(10)
+
+isLarge := flow.Derived(parent, func(p int) bool { return p > 50 })
+isLarge.Subscribe(func(v bool) { fmt.Println("large?", v) })
+
+parent.Set(100) // isLarge's subscribers fire with true
+
+isLarge.Close() // detach from parent when done — otherwise it stays
+                 // subscribed for the parent's entire lifetime
+```
+
+## Middleware
+
+```go
+store := flow.New("initial", flow.WithMiddleware(middleware.Logger[string]()))
+store.Set("updated")
+```
+
+## Async broadcast
+
+By default, `Set`/`Update` notify subscribers sequentially on the calling goroutine. For UI-style listeners, fire each one in its own goroutine instead:
 
 ```go
 store := flow.New(0, flow.WithAsyncBroadcast[int]())
 ```
 
-## Benchmarks
+## Notes on concurrency
 
-`go-flow` is designed for hot-path performance with near-zero allocations on the core loop.
-
-*(Specs: 11th Gen Intel Core i5 @ 2.70GHz, Windows)*
-
-| Benchmark | ns/op | B/op | allocs/op |
-| --- | --- | --- | --- |
-| `Get` | 13.1 ns/op | 0 B/op | 0 allocs/op |
-| `Set` | 25.1 ns/op | 0 B/op | 0 allocs/op |
-| `Set_WithSubscribers` | 64.7 ns/op | 80 B/op | 1 allocs/op |
-| `Concurrent_RW` | 137 ns/op | 48 B/op | 1 allocs/op |
+- Deadlock-proof means what it says: a subscriber can safely call `Set`, `Get`, or `Subscribe` on the same store. It does **not** mean cross-writer ordering is guaranteed — under concurrent `Set`/`Update` calls from multiple goroutines, subscriber notifications can interleave. If your use case needs strict ordering, embed a sequence number in your state and have subscribers discard stale values.
+- `WithAsyncBroadcast` spawns one goroutine per subscriber per update, unbounded. Fine for a handful of listeners; use your own fan-out/worker pool if you have many.
 
 ## License
 
-MIT License
+MIT
